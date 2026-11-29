@@ -136,6 +136,8 @@ class AccountClient {
       settings: PixezNetworkSettings.forHost(
         BASE_API_URL_HOST,
         userSetting.oauthNetworkMode,
+        echLookupUrl: userSetting.echLookupUrl,
+        proxyUrl: userSetting.proxyUrl,
       ),
     );
     dio.httpClientAdapter = ConversionLayerAdapter(compatibleClient);

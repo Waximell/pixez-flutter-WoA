@@ -15,6 +15,7 @@
  */
 
 import 'dart:io';
+
 import 'package:archive/archive.dart';
 import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/services.dart';
@@ -28,9 +29,10 @@ import 'package:pixez/main.dart';
 import 'package:pixez/models/ugoira_metadata_response.dart';
 import 'package:pixez/network/api_client.dart';
 import 'package:pixez/document_plugin.dart';
-import 'package:pixez/saf_plugin.dart';
+import 'package:pixez_saf/pixez_saf.dart';
 import 'package:pixez/models/illust.dart';
 import 'package:pixez/page/picture/illust_store.dart';
+import 'package:pixez_gif/pixez_gif.dart';
 import 'package:pixez/store/save_store.dart';
 
 part 'ugoira_store.g.dart';
@@ -52,8 +54,6 @@ abstract class _UgoiraStoreBase with Store {
   int total = 1;
   @observable
   bool isEncoding = false;
-
-  static const _platform = const MethodChannel('samples.flutter.dev/battery');
 
   List<FileSystemEntity> drawPool = [];
   UgoiraMetadataResponse? ugoiraMetadataResponse;
@@ -101,7 +101,8 @@ abstract class _UgoiraStoreBase with Store {
   @action
   Future<void> encodeGif(Illusts illusts) async {
     if (isEncoding) return;
-    if (drawPool.isEmpty || ugoiraMetadataResponse == null) {
+    final frames = ugoiraMetadataResponse?.ugoiraMetadata.frames;
+    if (drawPool.isEmpty || frames == null || frames.isEmpty) {
       BotToast.showText(text: "not ready");
       return;
     }
@@ -109,21 +110,43 @@ abstract class _UgoiraStoreBase with Store {
       isEncoding = true;
       final gifName = await buildSaveFileName(illusts, 0, ".gif");
       BotToast.showText(text: "[Encoding] $gifName");
-      final gifPath = await _platform.invokeMethod('getBatteryLevel', {
-        "path": drawPool.first.parent.path, // guarded by isEmpty check above
-        "delay": ugoiraMetadataResponse!.ugoiraMetadata.frames.first.delay,
-        "delay_array": ugoiraMetadataResponse!.ugoiraMetadata.frames
-            .map((e) => e.delay)
-            .toList(),
-      });
-      if (gifPath != null) {
-        final targetName = applySingleFolder(illusts, gifName);
-        await DocumentPlugin.saveFromPath(gifPath, targetName);
-        BotToast.showText(text: "[GifSaved] $gifName");
-        await _autoBookmarkAfterSave(illusts);
+      final frameDelays = frames.map((frame) => frame.delay).toList();
+      final targetName = applySingleFolder(illusts, gifName);
+      final files = {
+        for (final file in drawPool.whereType<File>())
+          file.uri.pathSegments.last: file.path,
+      };
+      final framePaths = [
+        for (final frame in frames)
+          files[frame.file] ??
+              (throw FileSystemException('GIF frame not found', frame.file)),
+      ];
+      final tempDir = await (await getTemporaryDirectory()).createTemp('gif_');
+      final gifFile = File.fromUri(tempDir.uri.resolve('encoded.gif'));
+      final bool? saved;
+      try {
+        await encodeGifFrames(
+          framePaths: framePaths,
+          frameDelays: frameDelays,
+          outputPath: gifFile.path,
+        );
+        saved = Platform.isWindows
+            ? await DocumentPlugin.save(await gifFile.readAsBytes(), targetName)
+            : await DocumentPlugin.saveFromPath(gifFile.path, targetName);
+      } finally {
+        await tempDir.delete(recursive: true);
       }
+      if (saved != true) {
+        BotToast.showText(text: "encode failed: could not save GIF");
+        return;
+      }
+      BotToast.showText(text: "[GifSaved] $gifName");
+      await _autoBookmarkAfterSave(illusts);
     } on PlatformException catch (e) {
       BotToast.showText(text: "encode failed: ${e.message ?? e.toString()}");
+    } catch (e) {
+      LPrinter.d(e);
+      BotToast.showText(text: "encode failed: $e");
     } finally {
       isEncoding = false;
     }

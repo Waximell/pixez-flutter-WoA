@@ -58,6 +58,8 @@ class OAuthClient {
       settings: PixezNetworkSettings.forHost(
         BASE_OAUTH_URL_HOST,
         userSetting.oauthNetworkMode,
+        echLookupUrl: userSetting.echLookupUrl,
+        proxyUrl: userSetting.proxyUrl,
       ),
     );
     httpClient.httpClientAdapter = ConversionLayerAdapter(compatibleClient);

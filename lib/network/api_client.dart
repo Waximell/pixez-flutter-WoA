@@ -73,6 +73,8 @@ class ApiClient {
       settings: PixezNetworkSettings.forHost(
         BASE_API_URL_HOST,
         userSetting.networkMode,
+        echLookupUrl: userSetting.echLookupUrl,
+        proxyUrl: userSetting.proxyUrl,
       ),
     );
     httpClient.httpClientAdapter = ConversionLayerAdapter(compatibleClient);
@@ -94,6 +96,7 @@ class ApiClient {
       settings: PixezNetworkSettings.forImages(
         userSetting.pictureSource,
         userSetting.networkMode,
+        proxyUrl: userSetting.proxyUrl,
       ),
     );
     return ConversionLayerAdapter(compatibleClient);
