@@ -1,7 +1,7 @@
 import 'package:fluent_ui/fluent_ui.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
-import 'package:window_manager/window_manager.dart';
+import 'package:window_manager/legacy.dart';
 
 class NavigationFramework extends StatefulWidget {
   final int initIndex;
@@ -281,9 +281,9 @@ class PixEzNavigator extends StatefulWidget {
     required Widget icon,
     required Widget title,
     required Widget Function(BuildContext) builder,
-  }) => PixEzNavigator.of(
-    context,
-  ).push(icon: icon, title: title, builder: builder);
+  }) =>
+      PixEzNavigator.of(context)
+          .push(icon: icon, title: title, builder: builder);
 
   static Future<T?> pushIndex<T extends Object?>(
     BuildContext context, {
