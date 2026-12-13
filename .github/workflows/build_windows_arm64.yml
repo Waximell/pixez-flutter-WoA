@@ -65,6 +65,10 @@ jobs:
           # 官方 zip 里的 Dart SDK 是 x64 的：删缓存，让 arm64 版 PowerShell 重下 aarch64 SDK。
           Remove-Item (Join-Path $flutterRoot 'bin\cache\dart-sdk') -Recurse -Force -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $flutterRoot 'bin\cache\engine-dart-sdk.stamp') -Force -ErrorAction SilentlyContinue
+          # 3.50 起 zip 里还带着 x64 编译的 flutter_tools.snapshot，arm64 VM 加载会直接报
+          # "Snapshot not compatible with the current VM configuration"，删掉让 flutter 重建
+          Remove-Item (Join-Path $flutterRoot 'bin\cache\flutter_tools.snapshot') -Force -ErrorAction SilentlyContinue
+          Remove-Item (Join-Path $flutterRoot 'bin\cache\flutter_tools.stamp') -Force -ErrorAction SilentlyContinue
           & (Join-Path $flutterRoot 'bin\internal\update_dart_sdk.ps1')
 
           Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $flutterRoot 'bin')
