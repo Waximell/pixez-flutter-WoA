@@ -40,6 +40,21 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: 读取上游最新版本（作为 MSIX 版本号）
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = gh api repos/Notsfsssf/pixez-flutter/releases/latest --jq .tag_name
+          $LASTEXITCODE = 0
+          if (-not $tag) { throw "取不到上游最新 release tag" }
+          # MSIX 版本号必须是四段数字，例如 0.9.115 -> 0.9.115.0
+          $parts = @((($tag -replace '^v','').Split('.')))
+          while ($parts.Count -lt 4) { $parts += '0' }
+          $msixVer = ($parts[0..3] -join '.')
+          Write-Output "上游 $tag → MSIX 版本 $msixVer"
+          "MSIX_VERSION=$msixVer" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
       - name: 确认宿主架构
         shell: pwsh
         run: |
@@ -134,6 +149,7 @@ jobs:
           dart run msix:create `
             --build-windows=false `
             --architecture=arm64 `
+            --version=$env:MSIX_VERSION `
             --certificate-path=$pfx `
             --certificate-password=$env:PFX_PASSWORD `
             --publisher="$env:PUBLISHER" `
@@ -153,6 +169,16 @@ jobs:
           Write-Output "Signer = $($sig.SignerCertificate.Subject)"
           if (-not $sig.SignerCertificate) { throw "MSIX 没有签名" }
           if ($sig.SignerCertificate.Subject -notmatch 'CN=Waximell') { throw "签名者不是预期证书" }
+
+          # 核对包清单里的版本号是否跟随上游
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $z = [System.IO.Compression.ZipFile]::OpenRead($msix.FullName)
+          $entry = $z.Entries | Where-Object { $_.FullName -eq 'AppxManifest.xml' } | Select-Object -First 1
+          $sr = New-Object System.IO.StreamReader($entry.Open())
+          $manifest = $sr.ReadToEnd(); $sr.Close(); $z.Dispose()
+          $m = [regex]::Match($manifest, '<Identity[^>]*Version="([^"]+)"')
+          Write-Output "清单版本 = $($m.Groups[1].Value)（期望 $env:MSIX_VERSION）"
+          if ($m.Groups[1].Value -ne $env:MSIX_VERSION) { throw "MSIX 清单版本与上游不一致" }
 
       - name: 打包 arm64 zip
         shell: pwsh
@@ -229,7 +255,7 @@ jobs:
           } else {
             "此分发随上游 master 编译，为 {{VERSION}}"
           }
-          $notes = $tpl.Replace('{{VERSION}}', "$env:RELEASE_VERSION（上游 $env:UPSTREAM_TAG）").TrimEnd()
+          $notes = $tpl.Replace('{{VERSION}}', $env:UPSTREAM_TAG).TrimEnd()
           $file = Join-Path $env:RUNNER_TEMP 'release-notes.md'
           Set-Content -Path $file -Value $notes -Encoding utf8NoBOM
           Get-ChildItem dist -Recurse -File | Select-Object FullName, Length | Format-Table -AutoSize
