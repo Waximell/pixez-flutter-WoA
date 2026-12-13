@@ -1,12 +1,12 @@
 name: Build Windows arm64
 
-# 产出三件：arm64 松散 zip、arm64 签名 MSIX、以及含两种架构 MSIX 的 bundle。
+# 产出三件：arm64 松散 zip、arm64 签名 MSIX、以及含两种架构 MSIX 的 .msixbundle。
 # 上游自己的 build_windows.yml 固定 windows-2022 + x64，本文件并行新增，不改动它。
 #
 # 三个 job：
 #   build   windows-11-arm  —— 编 arm64，出 zip + msix
-#   bundle  windows-2022    —— 取上游 x64 zip，签成 x64 msix，与 arm64 msix 合成 bundle
-#   release windows-2022    —— 发布 zip/msix/bundle（x64 msix 只在 bundle 里，不单独发布）
+#   bundle  windows-2022    —— 取上游 x64 zip，签成 x64 msix，用 MakeAppx 与 arm64 msix 合成 .msixbundle
+#   release windows-2022    —— 发布 zip/msix/msixbundle（x64 msix 只在 msixbundle 里，不单独发布）
 #
 # Flutter 版本不写死：从本仓库的 mise.toml 读取（你同步上游时它会一起更新）。
 
@@ -274,41 +274,56 @@ jobs:
           name: arm64-dist
           path: arm64-dist
 
-      - name: 合成 bundle
+      - name: 合成 MSIX bundle（arm64 + x64）
         shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.MSIX_PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.MSIX_PFX_PASSWORD }}
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path bundle | Out-Null
-          Copy-Item 'arm64-dist\*.msix' bundle\
-          Copy-Item 'out-x64\*.msix' bundle\
+          New-Item -ItemType Directory -Force -Path bundle-src | Out-Null
+          Copy-Item 'arm64-dist\*.msix' bundle-src\
+          Copy-Item 'out-x64\*.msix' bundle-src\
+          Get-ChildItem bundle-src | Select-Object Name, Length | Format-Table -AutoSize
 
-          $readme = @(
-            'PixEz WoA 分发包（bundle）',
-            '',
-            '本包内含两个 MSIX 安装包：',
-            '  - PowerShell 里先用 Get-AppxPackage 检查是否已装旧版',
-            '  - Windows ARM64 设备请安装文件名带 arm64 的那个',
-            '  - 传统 x64 设备请安装文件名带 x64 的那个',
-            '',
-            '安装前需要信任随包提供的自签名证书（见仓库 packaging/msix/README.md）。',
-            '证书为作者自行生成，不保证私钥安全，非常不建议信任；',
-            '如果你不需要安装包，建议直接使用 release 里的松散 zip。',
-            '',
-            "上游版本：$env:UPSTREAM_TAG"
-          )
-          Set-Content -Path 'bundle\README.txt' -Value ($readme -join "`r`n") -Encoding utf8
+          # MakeAppx 来自 Windows SDK（runner 已装 VS/SDK），不在 PATH 里，按版本目录找最新的 x64 版
+          $kits = 'C:\Program Files (x86)\Windows Kits\10\bin'
+          $makeappx = Get-ChildItem $kits -Recurse -Filter makeappx.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $makeappx) { $makeappx = Get-Command makeappx.exe -ErrorAction SilentlyContinue }
+          if (-not $makeappx) { throw "找不到 makeappx.exe（需要 Windows SDK）" }
+          Write-Output "makeappx: $($makeappx.FullName)"
 
-          $zip = 'pixez-woa-bundle.zip'
-          if (Test-Path $zip) { Remove-Item $zip -Force }
-          Compress-Archive -Path 'bundle\*' -DestinationPath $zip -CompressionLevel Optimal
-          Get-ChildItem bundle | Select-Object Name, Length | Format-Table -AutoSize
-          Get-Item $zip | Select-Object Name, Length | Format-Table -AutoSize
+          $bundle = 'pixez-woa.msixbundle'
+          if (Test-Path $bundle) { Remove-Item $bundle -Force }
+          & $makeappx.FullName bundle /d bundle-src /p $bundle /v
+          if ($LASTEXITCODE -ne 0) { throw "makeappx bundle 失败（退出码 $LASTEXITCODE）" }
+
+          # 用同一张自签证书给 bundle 签名
+          $pfx = Join-Path $env:RUNNER_TEMP 'msix-signing.pfx'
+          [System.IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64))
+          $signtool = Get-ChildItem $kits -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { $signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue }
+          if (-not $signtool) { throw "找不到 signtool.exe（需要 Windows SDK）" }
+          Write-Output "signtool: $($signtool.FullName)"
+
+          & $signtool.FullName sign /fd SHA256 /a /f $pfx /p $env:PFX_PASSWORD $bundle
+          if ($LASTEXITCODE -ne 0) { throw "bundle 签名失败（退出码 $LASTEXITCODE）" }
+
+          $sig = Get-AuthenticodeSignature $bundle
+          Write-Output "Status = $($sig.Status)"
+          Write-Output "Signer = $($sig.SignerCertificate.Subject)"
+          if (-not $sig.SignerCertificate) { throw "bundle 没有签名" }
+          if ($sig.SignerCertificate.Subject -notmatch 'CN=Waximell') { throw "签名者不是预期证书" }
+
+          Get-Item $bundle | Select-Object Name, Length | Format-Table -AutoSize
 
       - name: 上传 bundle
         uses: actions/upload-artifact@v7
         with:
           name: bundle-dist
-          path: pixez-woa-bundle.zip
+          path: pixez-woa.msixbundle
           if-no-files-found: error
 
   # ---------------------------------------------------------------- 发布
@@ -381,7 +396,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
-          $assets = @(Get-ChildItem dist -Recurse -File -Include *.msix,*.zip | ForEach-Object { $_.FullName })
+          $assets = @(Get-ChildItem dist -Recurse -File -Include *.msix,*.zip,*.msixbundle | ForEach-Object { $_.FullName })
           if ($assets.Count -lt 3) { throw "产物数量不对（期望 zip + msix + bundle）：$($assets -join ', ')" }
           gh release create $env:RELEASE_TAG @assets --title $env:RELEASE_TAG --notes-file $notesFile
           if ($LASTEXITCODE -ne 0) { throw "Release 创建失败" }
