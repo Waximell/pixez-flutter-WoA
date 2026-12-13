@@ -1,8 +1,14 @@
 name: Build Windows arm64
 
-# 目标：在 GitHub 官方 WOA runner（windows-11-arm）上编出原生 arm64 的 PixEz，
-# 并产出两份分发物：自签名的 MSIX 安装包 + 松散 zip。
-# 上游自己的 build_windows.yml 固定 windows-2022 + x64，本文件是并行新增的，不改动它。
+# 产出三件：arm64 松散 zip、arm64 签名 MSIX、以及含两种架构 MSIX 的 bundle。
+# 上游自己的 build_windows.yml 固定 windows-2022 + x64，本文件并行新增，不改动它。
+#
+# 三个 job：
+#   build   windows-11-arm  —— 编 arm64，出 zip + msix
+#   bundle  windows-2022    —— 取上游 x64 zip，签成 x64 msix，与 arm64 msix 合成 bundle
+#   release windows-2022    —— 发布 zip/msix/bundle（x64 msix 只在 bundle 里，不单独发布）
+#
+# Flutter 版本不写死：从本仓库的 mise.toml 读取（你同步上游时它会一起更新）。
 
 on:
   workflow_dispatch:
@@ -12,29 +18,23 @@ on:
         type: boolean
         default: false
       release_tag:
-        description: 'Release 标签（留空则自动用 v<版本>-woa；同版本重复发布时手动指定，如 v1.9.89-woa.2）'
+        description: 'Release 标签（留空自动：v<版本>-woa；撞名则自动追加上游 tag）'
         type: string
         default: ''
-
-# 本 workflow 只负责"构建 + 可选发布"，不做上游判断。
-# 上游判断在 check_upstream_release.yml：它被 master 的 push 触发，确认上游有新 Release 后
-# 通过 workflow_dispatch 调起这里（带 publish_release=true）。
 
 permissions:
   contents: write
 
-# 同一时间只保留一个构建；排队中的运行会在前一个结束后立刻开始，
-# 若期间已有同版本 Release，会在"确定版本与发布标签"步骤 10 秒内失败，不会白跑一小时。
 concurrency:
   group: build-windows-arm64
   cancel-in-progress: false
 
 jobs:
+  # ---------------------------------------------------------------- arm64 构建
   build:
-    name: Build Windows arm64
+    name: Build arm64
     runs-on: windows-11-arm
     timeout-minutes: 180
-
     steps:
       - name: 签出仓库
         uses: actions/checkout@v7
@@ -47,56 +47,27 @@ jobs:
           Write-Output "PROCESSOR_ARCHITECTURE = $env:PROCESSOR_ARCHITECTURE"
           Write-Output "OSArchitecture = $([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)"
 
-      - name: 确定版本与发布标签
-        shell: pwsh
-        env:
-          TAG_INPUT: ${{ inputs.release_tag }}
-          PUBLISH: ${{ inputs.publish_release }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          # 版本号从 pubspec.yaml 实时读取，上游同步后无需改任何文件
-          $full = ((Select-String -Path pubspec.yaml -Pattern '^version:').Line -replace '^version:\s*', '').Trim()
-          if (-not $full) { throw "读不到 pubspec.yaml 的 version" }
-          $short = ($full -split '\+')[0]
-
-          $tag = $env:TAG_INPUT
-          if (-not $tag) { $tag = "v$short-woa" }
-
-          Write-Output "版本：$full"
-          Write-Output "标签：$tag"
-
-          # 提前检查标签占用，避免下载 1GB Flutter、编译一小时后才失败
-          if ($env:PUBLISH -eq 'true') {
-            gh release view $tag --json tagName 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) { throw "Release $tag 已存在。同版本重复发布请手动 dispatch 并指定 release_tag（如 $tag.2）" }
-          }
-
-          "RELEASE_VERSION=$full" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: 安装 Flutter（arm64 宿主引导）
+      - name: 安装 Flutter（版本取自 mise.toml，arm64 宿主引导）
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $ver = '3.47.9'
+          $line = (Select-String -Path mise.toml -Pattern '^\s*flutter\s*=\s*"([^"]+)"').Line
+          if (-not $line) { throw "mise.toml 里找不到 flutter 版本" }
+          $ver = [regex]::Match($line, '"([^"]+)"').Groups[1].Value
+          Write-Output "mise.toml 指定 Flutter $ver"
+
           $zip = Join-Path $env:RUNNER_TEMP 'flutter.zip'
           $url = "https://storage.googleapis.com/flutter_infra_release/releases/stable/windows/flutter_windows_$ver-stable.zip"
-
-          Write-Output "下载 Flutter $ver"
           curl.exe -fL --retry 3 --retry-delay 5 -o $zip $url
           Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP -Force
           $flutterRoot = Join-Path $env:RUNNER_TEMP 'flutter'
 
-          # 官方 zip 里附带的 Dart SDK 是 x64 的。删掉缓存后，由 arm64 版 PowerShell
-          # 执行 update_dart_sdk.ps1，脚本会按宿主架构重新下载 aarch64 的 Dart SDK。
-          # 这一步是本机踩过的坑：不删的话 flutter 会以 x64 身份运行，编出来还是 x64。
+          # 官方 zip 里的 Dart SDK 是 x64 的：删缓存，让 arm64 版 PowerShell 重下 aarch64 SDK。
           Remove-Item (Join-Path $flutterRoot 'bin\cache\dart-sdk') -Recurse -Force -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $flutterRoot 'bin\cache\engine-dart-sdk.stamp') -Force -ErrorAction SilentlyContinue
           & (Join-Path $flutterRoot 'bin\internal\update_dart_sdk.ps1')
 
           Add-Content -Path $env:GITHUB_PATH -Value (Join-Path $flutterRoot 'bin')
-
           & (Join-Path $flutterRoot 'bin\flutter.bat') --version
           & (Join-Path $flutterRoot 'bin\flutter.bat') precache --windows
 
@@ -112,12 +83,16 @@ jobs:
         shell: pwsh
         run: flutter pub get --no-example --enforce-lockfile
 
-      - name: 生成代码（rhttp）
+      - name: 生成代码（子包）
         shell: pwsh
-        working-directory: plugins/rhttp/rhttp
-        run: dart run build_runner build
+        run: |
+          if (Test-Path 'plugins/rhttp/rhttp') {
+            Push-Location 'plugins/rhttp/rhttp'
+            dart run build_runner build
+            Pop-Location
+          }
 
-      - name: 生成代码（PixEz）
+      - name: 生成代码（根项目）
         shell: pwsh
         run: dart run build_runner build
 
@@ -141,8 +116,7 @@ jobs:
           if ($machine -ne 0xAA64) { throw ("不是 arm64（0xAA64），实际 0x{0:X4}" -f $machine) }
           Write-Output "架构校验通过：原生 arm64"
 
-      # ---- 分发物 1：自签名 MSIX ----
-      - name: 生成并签名 MSIX
+      - name: 生成并签名 arm64 MSIX
         shell: pwsh
         env:
           PFX_B64: ${{ secrets.MSIX_PFX_BASE64 }}
@@ -162,24 +136,22 @@ jobs:
             --publisher="$env:PUBLISHER" `
             --output-name=pixez-woa-arm64 `
             --output-path=out
-          if ($LASTEXITCODE -ne 0) { throw "MSIX 生成失败（退出码 $LASTEXITCODE）" }
-
+          if ($LASTEXITCODE -ne 0) { throw "arm64 MSIX 生成失败（退出码 $LASTEXITCODE）" }
           Get-ChildItem out -Filter *.msix | Select-Object Name, Length | Format-Table -AutoSize
 
-      - name: 校验 MSIX 签名
+      - name: 校验 arm64 MSIX 签名
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           $msix = Get-ChildItem out -Filter *.msix | Select-Object -First 1
-          if (-not $msix) { throw "没有产出 .msix" }
+          if (-not $msix) { throw "没有产出 arm64 .msix" }
           $sig = Get-AuthenticodeSignature $msix.FullName
-          Write-Output "Status   = $($sig.Status)"
-          Write-Output "Signer   = $($sig.SignerCertificate.Subject)"
+          Write-Output "Status = $($sig.Status)"
+          Write-Output "Signer = $($sig.SignerCertificate.Subject)"
           if (-not $sig.SignerCertificate) { throw "MSIX 没有签名" }
-          if ($sig.SignerCertificate.Subject -notmatch 'CN=Waximell') { throw "签名者不是预期证书：$($sig.SignerCertificate.Subject)" }
+          if ($sig.SignerCertificate.Subject -notmatch 'CN=Waximell') { throw "签名者不是预期证书" }
 
-      # ---- 分发物 2：松散 zip ----
-      - name: 打包 zip
+      - name: 打包 arm64 zip
         shell: pwsh
         run: |
           $src = 'build\windows\arm64\runner\Release'
@@ -188,45 +160,228 @@ jobs:
           Compress-Archive -Path "$src\*" -DestinationPath $zip -CompressionLevel Optimal
           Get-Item $zip | Select-Object Name, Length | Format-Table -AutoSize
 
-      - name: 上传产物
+      - name: 上传 arm64 产物
         uses: actions/upload-artifact@v7
         with:
-          name: windows-arm64-release
+          name: arm64-dist
           path: |
-            build/windows/arm64/runner/Release/**/*
             out/*.msix
             pixez-woa-windows-arm64.zip
           if-no-files-found: error
-          compression-level: 9
+          compression-level: 6
 
-      - name: 准备 Release 文案
-        if: ${{ inputs.publish_release }}
+  # ---------------------------------------------------------------- bundle 制作
+  bundle:
+    name: Bundle (x64 msix + arm64 msix)
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 60
+    steps:
+      - name: 签出仓库
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: 读取 Flutter 版本（mise.toml）
+        id: ver
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
-          $full = $env:RELEASE_VERSION
-          $tpl = if (Test-Path 'packaging/RELEASE-NOTES.md') {
-            Get-Content 'packaging/RELEASE-NOTES.md' -Raw
-          } else {
-            "此分发随上游 master 编译，为 {{VERSION}}"
-          }
-          $notes = $tpl.Replace('{{VERSION}}', $full).TrimEnd()
+          $line = (Select-String -Path mise.toml -Pattern '^\s*flutter\s*=\s*"([^"]+)"').Line
+          if (-not $line) { throw "mise.toml 里找不到 flutter 版本" }
+          $ver = [regex]::Match($line, '"([^"]+)"').Groups[1].Value
+          "flutter=$ver" >> $env:GITHUB_OUTPUT
 
-          $file = Join-Path $env:RUNNER_TEMP 'release-notes.md'
-          Set-Content -Path $file -Value $notes -Encoding utf8NoBOM
-          Write-Output "标签：$env:RELEASE_TAG"
+      - name: 安装 Flutter（x64）
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ steps.ver.outputs.flutter }}
+          channel: stable
+          cache: true
 
-      # ---- 可选：创建 GitHub Release（默认不触发）----
-      - name: 创建 Release
-        if: ${{ inputs.publish_release }}
+      - name: 还原依赖（仅为了能用 msix 工具）
+        shell: pwsh
+        run: flutter pub get --no-example --enforce-lockfile
+
+      - name: 下载上游最新 x64 包
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = $env:RELEASE_TAG
+          $tag = gh api repos/Notsfsssf/pixez-flutter/releases/latest --jq .tag_name
+          if (-not $tag) { throw "取不到上游最新 release tag" }
+          Write-Output "上游最新版本：$tag"
+          "UPSTREAM_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+          $url = "https://github.com/Notsfsssf/pixez-flutter/releases/download/$tag/windows-x86_64-release.zip"
+          $zip = Join-Path $env:RUNNER_TEMP 'x64.zip'
+          curl.exe -fL --retry 3 --retry-delay 5 -o $zip $url
+          if ($LASTEXITCODE -ne 0) { throw "下载上游 x64 包失败：$url" }
+
+          # 上游 zip 是平铺的（exe 与 data/ 直接在根），直接铺到 msix 期望的位置
+          $dst = 'build\windows\x64\runner\Release'
+          New-Item -ItemType Directory -Force -Path $dst | Out-Null
+          Expand-Archive -Path $zip -DestinationPath $dst -Force
+
+          # 兼容"套一层目录"的情况
+          if (-not (Test-Path (Join-Path $dst 'pixez.exe'))) {
+            $inner = Get-ChildItem $dst -Directory | Select-Object -First 1
+            if ($inner -and (Test-Path (Join-Path $inner.FullName 'pixez.exe'))) {
+              Get-ChildItem $inner.FullName -Force | Move-Item -Destination $dst -Force
+              Remove-Item $inner.FullName -Recurse -Force
+            }
+          }
+          if (-not (Test-Path (Join-Path $dst 'pixez.exe'))) { throw "上游包里没找到 pixez.exe" }
+          Get-ChildItem $dst | Select-Object -First 10 Name | Format-Table -AutoSize
+
+      - name: 生成并签名 x64 MSIX
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.MSIX_PFX_BASE64 }}
+          PFX_PASSWORD: ${{ secrets.MSIX_PFX_PASSWORD }}
+          PUBLISHER: ${{ secrets.MSIX_CERT_SUBJECT }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:PFX_B64) { throw "缺少 secret MSIX_PFX_BASE64" }
+          $pfx = Join-Path $env:RUNNER_TEMP 'msix-signing.pfx'
+          [System.IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64))
+
+          dart run msix:create `
+            --build-windows=false `
+            --architecture=x64 `
+            --certificate-path=$pfx `
+            --certificate-password=$env:PFX_PASSWORD `
+            --publisher="$env:PUBLISHER" `
+            --output-name=pixez-woa-x64 `
+            --output-path=out-x64
+          if ($LASTEXITCODE -ne 0) { throw "x64 MSIX 生成失败（退出码 $LASTEXITCODE）" }
+          Get-ChildItem out-x64 -Filter *.msix | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: 校验 x64 MSIX 签名
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $msix = Get-ChildItem out-x64 -Filter *.msix | Select-Object -First 1
+          if (-not $msix) { throw "没有产出 x64 .msix" }
+          $sig = Get-AuthenticodeSignature $msix.FullName
+          Write-Output "Signer = $($sig.SignerCertificate.Subject)"
+          if (-not $sig.SignerCertificate) { throw "x64 MSIX 没有签名" }
+          if ($sig.SignerCertificate.Subject -notmatch 'CN=Waximell') { throw "签名者不是预期证书" }
+
+      - name: 取回 arm64 产物
+        uses: actions/download-artifact@v4
+        with:
+          name: arm64-dist
+          path: arm64-dist
+
+      - name: 合成 bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path bundle | Out-Null
+          Copy-Item 'arm64-dist\*.msix' bundle\
+          Copy-Item 'out-x64\*.msix' bundle\
+
+          $readme = @(
+            'PixEz WoA 分发包（bundle）',
+            '',
+            '本包内含两个 MSIX 安装包：',
+            '  - PowerShell 里先用 Get-AppxPackage 检查是否已装旧版',
+            '  - Windows ARM64 设备请安装文件名带 arm64 的那个',
+            '  - 传统 x64 设备请安装文件名带 x64 的那个',
+            '',
+            '安装前需要信任随包提供的自签名证书（见仓库 packaging/msix/README.md）。',
+            '证书为作者自行生成，不保证私钥安全，非常不建议信任；',
+            '如果你不需要安装包，建议直接使用 release 里的松散 zip。',
+            '',
+            "上游版本：$env:UPSTREAM_TAG"
+          )
+          Set-Content -Path 'bundle\README.txt' -Value ($readme -join "`r`n") -Encoding utf8
+
+          $zip = 'pixez-woa-bundle.zip'
+          if (Test-Path $zip) { Remove-Item $zip -Force }
+          Compress-Archive -Path 'bundle\*' -DestinationPath $zip -CompressionLevel Optimal
+          Get-ChildItem bundle | Select-Object Name, Length | Format-Table -AutoSize
+          Get-Item $zip | Select-Object Name, Length | Format-Table -AutoSize
+
+      - name: 上传 bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: bundle-dist
+          path: pixez-woa-bundle.zip
+          if-no-files-found: error
+
+  # ---------------------------------------------------------------- 发布
+  release:
+    name: Publish release
+    needs: [build, bundle]
+    if: ${{ inputs.publish_release }}
+    runs-on: windows-2022
+    steps:
+      - name: 签出仓库
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: 确定版本与标签
+        shell: pwsh
+        env:
+          TAG_INPUT: ${{ inputs.release_tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $full = ((Select-String -Path pubspec.yaml -Pattern '^version:').Line -replace '^version:\s*', '').Trim()
+          if (-not $full) { throw "读不到 pubspec.yaml 的 version" }
+          $short = ($full -split '\+')[0]
+
+          $upstreamTag = gh api repos/Notsfsssf/pixez-flutter/releases/latest --jq .tag_name
+          Write-Output "pubspec 版本：$full ；上游最新：$upstreamTag"
+
+          $tag = $env:TAG_INPUT
+          if (-not $tag) {
+            $tag = "v$short-woa"
+            gh release view $tag --json tagName 2>$null | Out-Null
+            if ($LASTEXITCODE -eq 0) {
+              # 上游常出现"版本号只在 Android 侧变化、pubspec 不变"的情况，撞名时带上上游 tag
+              $tag = "v$short-$upstreamTag-woa"
+              Write-Output "v$short-woa 已存在，改用 $tag"
+            }
+          }
+          gh release view $tag --json tagName 2>$null | Out-Null
+          if ($LASTEXITCODE -eq 0) { throw "Release $tag 已存在，请手动指定 release_tag" }
+
+          "RELEASE_VERSION=$full" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "UPSTREAM_TAG=$upstreamTag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output "将发布：$tag"
+
+      - name: 取回产物
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+
+      - name: 准备 Release 文案
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tpl = if (Test-Path 'packaging/RELEASE-NOTES.md') {
+            Get-Content 'packaging/RELEASE-NOTES.md' -Raw
+          } else {
+            "此分发随上游 master 编译，为 {{VERSION}}"
+          }
+          $notes = $tpl.Replace('{{VERSION}}', "$env:RELEASE_VERSION（上游 $env:UPSTREAM_TAG）").TrimEnd()
+          $file = Join-Path $env:RUNNER_TEMP 'release-notes.md'
+          Set-Content -Path $file -Value $notes -Encoding utf8NoBOM
+          Get-ChildItem dist -Recurse -File | Select-Object FullName, Length | Format-Table -AutoSize
+
+      - name: 创建 Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = 'Stop'
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
-          $assets = @(Get-ChildItem out -Filter *.msix | ForEach-Object { $_.FullName })
-          $assets += (Get-Item 'pixez-woa-windows-arm64.zip').FullName
-          gh release create $tag @assets --title $tag --notes-file $notesFile
+          $assets = @(Get-ChildItem dist -Recurse -File -Include *.msix,*.zip | ForEach-Object { $_.FullName })
+          if ($assets.Count -lt 3) { throw "产物数量不对（期望 zip + msix + bundle）：$($assets -join ', ')" }
+          gh release create $env:RELEASE_TAG @assets --title $env:RELEASE_TAG --notes-file $notesFile
           if ($LASTEXITCODE -ne 0) { throw "Release 创建失败" }
