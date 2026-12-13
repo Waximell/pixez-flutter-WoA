@@ -18,7 +18,7 @@ on:
         type: boolean
         default: false
       release_tag:
-        description: 'Release 标签（留空自动：v<版本>-woa；撞名则自动追加上游 tag）'
+        description: 'Release 标签（留空则用 v<上游最新 release tag>-woa）'
         type: string
         default: ''
 
@@ -352,15 +352,10 @@ jobs:
           $upstreamTag = gh api repos/Notsfsssf/pixez-flutter/releases/latest --jq .tag_name
           Write-Output "pubspec 版本：$full ；上游最新：$upstreamTag"
 
+          # 标签：优先用你手填的；留空则跟随上游最新 release 的 tag
           $tag = $env:TAG_INPUT
           if (-not $tag) {
-            $tag = "v$short-woa"
-            gh release view $tag --json tagName 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) {
-              # 上游常出现"版本号只在 Android 侧变化、pubspec 不变"的情况，撞名时带上上游 tag
-              $tag = "v$short-$upstreamTag-woa"
-              Write-Output "v$short-woa 已存在，改用 $tag"
-            }
+            if ($upstreamTag) { $tag = "v$upstreamTag-woa" } else { $tag = "v$short-woa" }
           }
           gh release view $tag --json tagName 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) { throw "Release $tag 已存在，请手动指定 release_tag" }
