@@ -49,12 +49,18 @@ jobs:
           $tag = gh api repos/Notsfsssf/pixez-flutter/releases/latest --jq .tag_name
           $LASTEXITCODE = 0
           if (-not $tag) { throw "取不到上游最新 release tag" }
-          # MSIX 版本号必须是四段数字，例如 0.9.115 -> 0.9.115.0
-          $parts = @((($tag -replace '^v','').Split('.')))
-          while ($parts.Count -lt 4) { $parts += '0' }
-          $msixVer = ($parts[0..3] -join '.')
+          # MSIX 版本号取「应用的主次版本 + 上游补丁号」，保证单调递增可覆盖升级：
+          #   pubspec 1.9.90 + 上游 0.9.115  ->  1.9.115.0（下次 0.9.116 -> 1.9.116.0）
+          $pub = ((Select-String -Path pubspec.yaml -Pattern '^version:').Line -replace '^version:\s*', '').Trim()
+          $mm = (($pub -split '\+')[0]).Split('.')
+          if ($mm.Count -lt 2) { throw "读不出 pubspec 的主次版本：$pub" }
+          $upParts = ($tag -replace '^v','').Split('.')
+          $patch = $upParts[$upParts.Count - 1]
+          if ($patch -notmatch '^\d+$') { $patch = '0' }
+          $msixVer = "$($mm[0]).$($mm[1]).$patch.0"
           Write-Output "上游 $tag → MSIX 版本 $msixVer"
           "MSIX_VERSION=$msixVer" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: 确认宿主架构
         shell: pwsh
         run: |
