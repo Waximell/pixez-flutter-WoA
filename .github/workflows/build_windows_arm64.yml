@@ -1,12 +1,11 @@
 name: Build Windows arm64
 
-# 产出三件：arm64 松散 zip、arm64 签名 MSIX、以及含两种架构 MSIX 的 .msixbundle。
+# 产出两件：arm64 松散 zip、arm64 签名 MSIX。
 # 上游自己的 build_windows.yml 固定 windows-2022 + x64，本文件并行新增，不改动它。
 #
-# 三个 job：
+# 两个 job：
 #   build   windows-11-arm  —— 编 arm64，出 zip + msix
-#   bundle  windows-2022    —— 取上游 x64 zip，签成 x64 msix，用 MakeAppx 与 arm64 msix 合成 .msixbundle
-#   release windows-2022    —— 发布 zip/msix/msixbundle（x64 msix 只在 msixbundle 里，不单独发布）
+#   release windows-2022    —— 发布 zip 与 msix
 #
 # Flutter 版本不写死：从本仓库的 mise.toml 读取（你同步上游时它会一起更新）。
 
@@ -174,166 +173,10 @@ jobs:
           if-no-files-found: error
           compression-level: 6
 
-  # ---------------------------------------------------------------- bundle 制作
-  bundle:
-    name: Bundle (x64 msix + arm64 msix)
-    needs: build
-    runs-on: windows-2022
-    timeout-minutes: 60
-    steps:
-      - name: 签出仓库
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 1
-
-      - name: 读取 Flutter 版本（mise.toml）
-        id: ver
-        shell: pwsh
-        run: |
-          $line = (Select-String -Path mise.toml -Pattern '^\s*flutter\s*=\s*"([^"]+)"').Line
-          if (-not $line) { throw "mise.toml 里找不到 flutter 版本" }
-          $ver = [regex]::Match($line, '"([^"]+)"').Groups[1].Value
-          "flutter=$ver" >> $env:GITHUB_OUTPUT
-
-      - name: 安装 Flutter（x64）
-        uses: subosito/flutter-action@v2
-        with:
-          flutter-version: ${{ steps.ver.outputs.flutter }}
-          channel: stable
-          cache: true
-
-      - name: 还原依赖（仅为了能用 msix 工具）
-        shell: pwsh
-        run: flutter pub get --no-example --enforce-lockfile
-
-      - name: 下载上游最新 x64 包
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $tag = gh api repos/Notsfsssf/pixez-flutter/releases/latest --jq .tag_name
-          if (-not $tag) { throw "取不到上游最新 release tag" }
-          Write-Output "上游最新版本：$tag"
-          "UPSTREAM_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-          $url = "https://github.com/Notsfsssf/pixez-flutter/releases/download/$tag/windows-x86_64-release.zip"
-          $zip = Join-Path $env:RUNNER_TEMP 'x64.zip'
-          curl.exe -fL --retry 3 --retry-delay 5 -o $zip $url
-          if ($LASTEXITCODE -ne 0) { throw "下载上游 x64 包失败：$url" }
-
-          # 上游 zip 是平铺的（exe 与 data/ 直接在根），直接铺到 msix 期望的位置
-          $dst = 'build\windows\x64\runner\Release'
-          New-Item -ItemType Directory -Force -Path $dst | Out-Null
-          Expand-Archive -Path $zip -DestinationPath $dst -Force
-
-          # 兼容"套一层目录"的情况
-          if (-not (Test-Path (Join-Path $dst 'pixez.exe'))) {
-            $inner = Get-ChildItem $dst -Directory | Select-Object -First 1
-            if ($inner -and (Test-Path (Join-Path $inner.FullName 'pixez.exe'))) {
-              Get-ChildItem $inner.FullName -Force | Move-Item -Destination $dst -Force
-              Remove-Item $inner.FullName -Recurse -Force
-            }
-          }
-          if (-not (Test-Path (Join-Path $dst 'pixez.exe'))) { throw "上游包里没找到 pixez.exe" }
-          Get-ChildItem $dst | Select-Object -First 10 Name | Format-Table -AutoSize
-
-      - name: 生成并签名 x64 MSIX
-        shell: pwsh
-        env:
-          PFX_B64: ${{ secrets.MSIX_PFX_BASE64 }}
-          PFX_PASSWORD: ${{ secrets.MSIX_PFX_PASSWORD }}
-          PUBLISHER: ${{ secrets.MSIX_CERT_SUBJECT }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if (-not $env:PFX_B64) { throw "缺少 secret MSIX_PFX_BASE64" }
-          $pfx = Join-Path $env:RUNNER_TEMP 'msix-signing.pfx'
-          [System.IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64))
-
-          dart run msix:create `
-            --build-windows=false `
-            --architecture=x64 `
-            --certificate-path=$pfx `
-            --certificate-password=$env:PFX_PASSWORD `
-            --publisher="$env:PUBLISHER" `
-            --output-name=pixez-woa-x64 `
-            --output-path=out-x64
-          if ($LASTEXITCODE -ne 0) { throw "x64 MSIX 生成失败（退出码 $LASTEXITCODE）" }
-          Get-ChildItem out-x64 -Filter *.msix | Select-Object Name, Length | Format-Table -AutoSize
-
-      - name: 校验 x64 MSIX 签名
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $msix = Get-ChildItem out-x64 -Filter *.msix | Select-Object -First 1
-          if (-not $msix) { throw "没有产出 x64 .msix" }
-          $sig = Get-AuthenticodeSignature $msix.FullName
-          Write-Output "Signer = $($sig.SignerCertificate.Subject)"
-          if (-not $sig.SignerCertificate) { throw "x64 MSIX 没有签名" }
-          if ($sig.SignerCertificate.Subject -notmatch 'CN=Waximell') { throw "签名者不是预期证书" }
-
-      - name: 取回 arm64 产物
-        uses: actions/download-artifact@v4
-        with:
-          name: arm64-dist
-          path: arm64-dist
-
-      - name: 合成 MSIX bundle（arm64 + x64）
-        shell: pwsh
-        env:
-          PFX_B64: ${{ secrets.MSIX_PFX_BASE64 }}
-          PFX_PASSWORD: ${{ secrets.MSIX_PFX_PASSWORD }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Force -Path bundle-src | Out-Null
-          Copy-Item 'arm64-dist\*.msix' bundle-src\
-          Copy-Item 'out-x64\*.msix' bundle-src\
-          Get-ChildItem bundle-src | Select-Object Name, Length | Format-Table -AutoSize
-
-          # MakeAppx 来自 Windows SDK（runner 已装 VS/SDK），不在 PATH 里，按版本目录找最新的 x64 版
-          $kits = 'C:\Program Files (x86)\Windows Kits\10\bin'
-          $makeappx = Get-ChildItem $kits -Recurse -Filter makeappx.exe -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
-          if (-not $makeappx) { $makeappx = Get-Command makeappx.exe -ErrorAction SilentlyContinue }
-          if (-not $makeappx) { throw "找不到 makeappx.exe（需要 Windows SDK）" }
-          Write-Output "makeappx: $($makeappx.FullName)"
-
-          $bundle = 'pixez-woa.msixbundle'
-          if (Test-Path $bundle) { Remove-Item $bundle -Force }
-          & $makeappx.FullName bundle /d bundle-src /p $bundle /v
-          if ($LASTEXITCODE -ne 0) { throw "makeappx bundle 失败（退出码 $LASTEXITCODE）" }
-
-          # 用同一张自签证书给 bundle 签名
-          $pfx = Join-Path $env:RUNNER_TEMP 'msix-signing.pfx'
-          [System.IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64))
-          $signtool = Get-ChildItem $kits -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match '\\x64\\' } | Sort-Object FullName -Descending | Select-Object -First 1
-          if (-not $signtool) { $signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue }
-          if (-not $signtool) { throw "找不到 signtool.exe（需要 Windows SDK）" }
-          Write-Output "signtool: $($signtool.FullName)"
-
-          & $signtool.FullName sign /fd SHA256 /a /f $pfx /p $env:PFX_PASSWORD $bundle
-          if ($LASTEXITCODE -ne 0) { throw "bundle 签名失败（退出码 $LASTEXITCODE）" }
-
-          $sig = Get-AuthenticodeSignature $bundle
-          Write-Output "Status = $($sig.Status)"
-          Write-Output "Signer = $($sig.SignerCertificate.Subject)"
-          if (-not $sig.SignerCertificate) { throw "bundle 没有签名" }
-          if ($sig.SignerCertificate.Subject -notmatch 'CN=Waximell') { throw "签名者不是预期证书" }
-
-          Get-Item $bundle | Select-Object Name, Length | Format-Table -AutoSize
-
-      - name: 上传 bundle
-        uses: actions/upload-artifact@v7
-        with:
-          name: bundle-dist
-          path: pixez-woa.msixbundle
-          if-no-files-found: error
-
   # ---------------------------------------------------------------- 发布
   release:
     name: Publish release
-    needs: [build, bundle]
+    needs: build
     if: ${{ inputs.publish_release }}
     runs-on: windows-2022
     steps:
@@ -395,7 +238,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.md'
-          $assets = @(Get-ChildItem dist -Recurse -File -Include *.msix,*.zip,*.msixbundle | ForEach-Object { $_.FullName })
-          if ($assets.Count -lt 3) { throw "产物数量不对（期望 zip + msix + bundle）：$($assets -join ', ')" }
+          $assets = @(Get-ChildItem dist -Recurse -File -Include *.msix,*.zip | ForEach-Object { $_.FullName })
+          if ($assets.Count -lt 2) { throw "产物数量不对（期望 zip + msix）：$($assets -join ', ')" }
           gh release create $env:RELEASE_TAG @assets --title $env:RELEASE_TAG --notes-file $notesFile
           if ($LASTEXITCODE -ne 0) { throw "Release 创建失败" }
