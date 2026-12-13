@@ -205,12 +205,15 @@ jobs:
             if ($upstreamTag) { $tag = "v$upstreamTag-woa" } else { $tag = "v$short-woa" }
           }
           gh release view $tag --json tagName 2>$null | Out-Null
-          if ($LASTEXITCODE -eq 0) { throw "Release $tag 已存在，请手动指定 release_tag" }
+          $exists = ($LASTEXITCODE -eq 0)
+          $LASTEXITCODE = 0   # 清掉探测命令留下的非零退出码，否则整个步骤会被判失败
+          if ($exists) { throw "Release $tag 已存在，请手动指定 release_tag" }
 
           "RELEASE_VERSION=$full" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "UPSTREAM_TAG=$upstreamTag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Output "将发布：$tag"
+exit 0
 
       - name: 取回产物
         uses: actions/download-artifact@v4
