@@ -213,7 +213,7 @@ jobs:
           "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "UPSTREAM_TAG=$upstreamTag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Output "将发布：$tag"
-exit 0
+          exit 0
 
       - name: 取回产物
         uses: actions/download-artifact@v4
